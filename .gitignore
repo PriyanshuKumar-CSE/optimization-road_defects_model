@@ -1,0 +1,18 @@
+# input data (frames, LLM-bench artefacts): local only
+bench/
+
+# experiment outputs: frames, labels, checkpoints, exported models (persisted on Google Drive)
+road_defect_experiment/
+
+# large model binaries
+*.onnx
+*.pt
+*.engine
+*_openvino_model/
+
+# python / tooling
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+runs/
