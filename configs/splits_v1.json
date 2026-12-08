@@ -1,0 +1,16 @@
+{
+  "version": "splits_v1",
+  "unit": "road (package); every video of a road goes to one split",
+  "splits": {
+    "train": ["TR0101P3", "TR0102P3", "TR0103P3", "TR0113P3"],
+    "val":   ["TR0704P3", "TR0114P3"],
+    "test":  ["PILOT-ramnagar", "TR0111P3"]
+  },
+  "rationale": [
+    "Split by road, not frame or video: frames 1 s apart and the 4-5 videos of one road share the same surface.",
+    "train keeps ~70% of frames and nearly all of the rare classes (alligator crack, bleeding, depression, shoving), which exist mainly on TR0101P3/TR0102P3/TR0103P3/TR0113P3.",
+    "val (~17%): TR0114P3 was recorded on 2026-11-13, two months after most others, adding a lighting/season difference; TR0704P3 is a separate district road.",
+    "test (~13%): PILOT-ramnagar is an R&B road outside the TRRDA set with many potholes; TR0111P3 has the most longitudinal/transverse cracks (thin-crack evaluation).",
+    "Chosen after looking at teacher label counts per road (notebook 02 section 6), before any student training."
+  ]
+}

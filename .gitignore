@@ -16,3 +16,6 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 runs/
+
+# local scratch notebooks
+notebooks/_*.ipynb
