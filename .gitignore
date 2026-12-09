@@ -19,3 +19,6 @@ runs/
 
 # local scratch notebooks
 notebooks/_*.ipynb
+
+# staging folder for Google Drive upload
+upload_to_drive/

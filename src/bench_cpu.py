@@ -3,7 +3,8 @@
     python bench_cpu.py --model road_defects.onnx --backend ort-cpu \
         --images list.txt --imgsz 640 --warmup 10 --iters 200 --out result.json
 
-Backends: ort-cpu, ort-cuda, openvino (CPU). Model-only latency is measured by
+Backends: ort-cpu, ort-cuda, openvino (CPU), torch (Ultralytics .pt as a fused torch module).
+Load time covers building the session / compiling the model, not the Python imports. Model-only latency is measured by
 re-running the network on already-preprocessed tensors; end-to-end latency
 includes image decode-free preprocessing (letterbox + normalise), inference and
 decode + NMS. Images are read from disk before timing starts.
@@ -47,35 +48,30 @@ def peak_rss_mb():
 
 
 def load_backend(args):
+    """Load through rd_common.load_detector so the benchmark runs exactly the deployed code."""
+    from rd_common import load_detector
+    static_hw = tuple(int(v) for v in args.static_hw.lower().split("x")) if args.static_hw else None
+    if args.imgsz_static and not static_hw:
+        static_hw = (args.imgsz, args.imgsz)
     t0 = time.perf_counter()
+    det = load_detector(args.model, args.backend, imgsz=args.imgsz, rect=args.rect,
+                        threads=args.threads or None, static_hw=static_hw, hint=args.ov_hint)
+    load_ms = (time.perf_counter() - t0) * 1000
+    info = {"detector": type(det).__name__}
     if args.backend.startswith("ort"):
         import onnxruntime as ort
-        so = ort.SessionOptions()
-        if args.threads:
-            so.intra_op_num_threads = args.threads
-        prov = ["CUDAExecutionProvider", "CPUExecutionProvider"] if args.backend == "ort-cuda" \
-            else ["CPUExecutionProvider"]
-        sess = ort.InferenceSession(args.model, sess_options=so, providers=prov)
-        name = sess.get_inputs()[0].name
-        info = {"providers": sess.get_providers(), "ort_version": ort.__version__}
-        run = lambda x: sess.run(None, {name: x})[0]  # noqa: E731
+        info.update(providers=det.providers, ort_version=ort.__version__)
     elif args.backend == "openvino":
         import openvino as ov
-        core = ov.Core()
-        cfg = {"PERFORMANCE_HINT": args.ov_hint}
-        if args.threads:
-            cfg["INFERENCE_NUM_THREADS"] = args.threads
-        model = core.read_model(args.model)
-        if args.imgsz_static:
-            model.reshape([1, 3, args.imgsz, args.imgsz])
-        cm = core.compile_model(model, "CPU", cfg)
-        req = cm.create_infer_request()
-        info = {"openvino_version": ov.__version__, "hint": args.ov_hint,
-                "device": core.get_property("CPU", "FULL_DEVICE_NAME")}
-        run = lambda x: req.infer({0: x})[cm.output(0)]  # noqa: E731
-    else:
-        raise ValueError(args.backend)
-    return run, (time.perf_counter() - t0) * 1000, info
+        info.update(openvino_version=ov.__version__, hint=args.ov_hint, static_hw=static_hw,
+                    device=ov.Core().get_property("CPU", "FULL_DEVICE_NAME"),
+                    inference_precision=str(det.compiled.get_property("INFERENCE_PRECISION_HINT")),
+                    num_streams=str(det.compiled.get_property("NUM_STREAMS")),
+                    inference_threads=str(det.compiled.get_property("INFERENCE_NUM_THREADS")))
+    elif args.backend == "torch":
+        import torch
+        info.update(torch_version=torch.__version__, torch_threads=torch.get_num_threads())
+    return det.infer, load_ms, info
 
 
 def model_size_mb(path):
@@ -88,10 +84,11 @@ def model_size_mb(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--backend", default="ort-cpu")
+    ap.add_argument("--backend", default="ort-cpu", choices=["ort-cpu", "ort-cuda", "openvino", "torch"])
     ap.add_argument("--images", required=True, help="text file, one image path per line")
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--imgsz-static", action="store_true", help="reshape OV model to imgsz x imgsz")
+    ap.add_argument("--static-hw", default="", help="OpenVINO: reshape to a fixed input, e.g. 384x640")
     ap.add_argument("--rect", action="store_true", help="minimal (stride) padding instead of square")
     ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--iou", type=float, default=0.7)

@@ -181,7 +181,39 @@ def read_onnx_metadata(path) -> dict:
     return meta
 
 
-class OnnxDetector:
+class _Detector:
+    """Shared letterbox -> network -> decode + NMS -> original-pixel boxes, with timings.
+
+    Subclasses only provide `infer(x) -> raw [1, 4+nc, anchors]`, so every backend
+    (ONNX Runtime, OpenVINO, PyTorch) uses byte-identical pre- and post-processing.
+    """
+    imgsz: int = 640
+    rect: bool = True
+    load_ms: float = 0.0
+
+    def preprocess(self, img_bgr):
+        lb, r, pad = letterbox(img_bgr, self.imgsz, auto=self.rect)
+        return to_tensor(lb), r, pad
+
+    def infer(self, x: np.ndarray) -> np.ndarray:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    def __call__(self, img_bgr, conf=0.25, iou=0.7, max_det=300, agnostic=False) -> Detections:
+        t0 = time.perf_counter()
+        x, r, pad = self.preprocess(img_bgr)
+        t1 = time.perf_counter()
+        out = self.infer(x)
+        t2 = time.perf_counter()
+        xyxy, s, c = decode_yolo(out[0], conf, iou, max_det, agnostic)
+        xyxy = scale_boxes_to_original(xyxy, r, pad, img_bgr.shape[:2])
+        t3 = time.perf_counter()
+        return Detections(xyxy, s, c, img_bgr.shape[:2],
+                          {"pre": (t1 - t0) * 1e3, "infer": (t2 - t1) * 1e3,
+                           "post": (t3 - t2) * 1e3, "total": (t3 - t0) * 1e3,
+                           "input_shape": list(x.shape)})
+
+
+class OnnxDetector(_Detector):
     """ONNX Runtime YOLO detector (no NMS in graph) with timed pre/infer/post."""
 
     def __init__(self, path, providers=None, imgsz: int = 640, rect: bool = False,
@@ -199,26 +231,72 @@ class OnnxDetector:
         self.imgsz = imgsz
         self.rect = rect
 
-    def preprocess(self, img_bgr):
-        lb, r, pad = letterbox(img_bgr, self.imgsz, auto=self.rect)
-        return to_tensor(lb), r, pad
-
     def infer(self, x: np.ndarray) -> np.ndarray:
         return self.session.run(None, {self.input_name: x})[0]
 
-    def __call__(self, img_bgr, conf=0.25, iou=0.7, max_det=300, agnostic=False) -> Detections:
+
+class OpenVINODetector(_Detector):
+    """OpenVINO CPU detector for an IR (.xml/.bin) or ONNX file with the same raw output.
+
+    static_hw=(H, W) reshapes the model to one fixed input shape (e.g. 384x640, what a
+    16:9 frame becomes under rect letterboxing); None keeps the dynamic shape.
+    """
+
+    def __init__(self, path, imgsz: int = 640, rect: bool = True, static_hw=None,
+                 hint: str = "LATENCY", threads: int | None = None):
+        import openvino as ov
         t0 = time.perf_counter()
-        x, r, pad = self.preprocess(img_bgr)
-        t1 = time.perf_counter()
-        out = self.infer(x)
-        t2 = time.perf_counter()
-        xyxy, s, c = decode_yolo(out[0], conf, iou, max_det, agnostic)
-        xyxy = scale_boxes_to_original(xyxy, r, pad, img_bgr.shape[:2])
-        t3 = time.perf_counter()
-        return Detections(xyxy, s, c, img_bgr.shape[:2],
-                          {"pre": (t1 - t0) * 1e3, "infer": (t2 - t1) * 1e3,
-                           "post": (t3 - t2) * 1e3, "total": (t3 - t0) * 1e3,
-                           "input_shape": list(x.shape)})
+        core = ov.Core()
+        model = core.read_model(str(path))
+        if static_hw:
+            model.reshape([1, 3, int(static_hw[0]), int(static_hw[1])])
+        cfg = {"PERFORMANCE_HINT": hint}
+        if threads:
+            cfg["INFERENCE_NUM_THREADS"] = threads
+        self.compiled = core.compile_model(model, "CPU", cfg)
+        self.request = self.compiled.create_infer_request()
+        self.output = self.compiled.output(0)
+        self.load_ms = (time.perf_counter() - t0) * 1000
+        self.imgsz, self.rect, self.static_hw = imgsz, rect, static_hw
+
+    def infer(self, x: np.ndarray) -> np.ndarray:
+        return self.request.infer({0: x})[self.output]
+
+
+class TorchDetector(_Detector):
+    """Ultralytics .pt checkpoint run as a plain fused torch module (no Ultralytics predictor),
+    so it shares this module's letterbox and NMS with the exported models."""
+
+    def __init__(self, path, imgsz: int = 640, rect: bool = True, threads: int | None = None):
+        import torch
+        from ultralytics import YOLO
+        if threads:
+            torch.set_num_threads(threads)
+        t0 = time.perf_counter()
+        self.model = YOLO(str(path)).model.float().fuse().eval()
+        self.load_ms = (time.perf_counter() - t0) * 1000
+        self._torch = torch
+        self.imgsz, self.rect = imgsz, rect
+
+    def infer(self, x: np.ndarray) -> np.ndarray:
+        with self._torch.inference_mode():
+            y = self.model(self._torch.from_numpy(x))
+        y = y[0] if isinstance(y, (list, tuple)) else y
+        return y.numpy()
+
+
+def load_detector(path, backend: str = "auto", imgsz: int = 640, rect: bool = True, **kw) -> _Detector:
+    """backend: ort-cpu | ort-cuda | openvino | torch | auto (from the file suffix)."""
+    path = str(path)
+    if backend == "auto":
+        backend = "torch" if path.endswith(".pt") else "openvino" if path.endswith(".xml") else "ort-cpu"
+    if backend == "torch":
+        return TorchDetector(path, imgsz, rect, threads=kw.get("threads"))
+    if backend == "openvino":
+        return OpenVINODetector(path, imgsz, rect, static_hw=kw.get("static_hw"),
+                                hint=kw.get("hint", "LATENCY"), threads=kw.get("threads"))
+    prov = ["CUDAExecutionProvider", "CPUExecutionProvider"] if backend == "ort-cuda" else None
+    return OnnxDetector(path, prov, imgsz, rect, intra_op_threads=kw.get("threads"))
 
 
 # --------------------------------------------------------------------- drawing
